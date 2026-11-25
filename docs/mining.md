@@ -337,17 +337,124 @@ is only −0.05.
   0.965 with). This is no evidence either way, since the rule uses only fire
   counts.
 
-### Evaluation: not done yet
+### Evaluation against baselines
 
-**There are no ground-truth labels**, so precision, recall, ROC-AUC and PR
-curves cannot be measured yet. Where the labels come from is still an open
-decision from the proposal.
+`python controllers/evaluate_mining.py` evaluates both tasks against baselines
+and writes `mining_eval_results/` (CSVs and `run_info.json`). It is read-only (one
+`REPEATABLE READ, READ ONLY` transaction; it does not even log itself), uses
+fixed seeds, and gives byte-identical CSVs when rerun on the same data. It
+reuses the clustering, silhouette and feature code of the two jobs unchanged.
 
-The job prints one stand-in: on the test months it compares the score with a
-simple rule, `z_n >= 3` and at least 10 detections (67 district-months, 0.14%).
-ROC-AUC is 0.965 and average precision 0.124; 31 of the 67 are flagged. Since
-`z_n` is one of the features, this only shows that the forest ranks the
-rule's months near the top. It is not accuracy.
+**Data of this evaluation:** run of 2026-11-25 on a warehouse rebuilt from
+`main` with 13,576,064 fact rows (4,379,616 Thai `dq_pass`, last date
+2026-09-16) and NDVI to 2026-08. These numbers therefore differ slightly from
+the task 1 and task 2 results above (13,593,806 / 13,595,257 fact rows). **Rerun
+the script after every data refresh** and update this section from its CSVs.
+
+#### Task 1: ST-DBSCAN vs baselines (fire year 2023/24)
+
+Silhouette as in *Clustering quality* (same function, same space: 1 unit = 1.5
+km and 2 days, 2,000 sampled clustered detections, seed 42). ARI is the Adjusted
+Rand Index against ST-DBSCAN, (a) with every noise point as its own cluster and
+(b) on the detections both methods put in an event.
+
+Full fire year, 415,226 detections:
+
+| Method | Events | Noise % | Largest event | Silhouette | ARI (a) | ARI (b) |
+|---|---:|---:|---:|---:|---:|---:|
+| **ST-DBSCAN** (1.5 km, 2 days, 3) | 26,586 | 23.9 | 4,697 | 0.466 | 1 | 1 |
+| DBSCAN, space only (1.5 km, 3) | 7,624 | 3.2 | 185,123 | −0.598 | 0.003 | 0.004 |
+| Same 1.5 km grid cell and local day (≥ 3) | 41,556 | 48.4 | 47 | 0.533 | 0.034 | 0.048 |
+
+50,000 consecutive detections from 2024-02-01 (a block in time, not a random
+sample: a random 12% sample would thin the density and turn most of every
+method's clusters into noise). ST-DBSCAN is rerun on the same block:
+
+| Method | Events | Noise % | Largest event | Silhouette | ARI (a) | ARI (b) |
+|---|---:|---:|---:|---:|---:|---:|
+| **ST-DBSCAN** | 3,745 | 23.0 | 739 | 0.558 | 1 | 1 |
+| DBSCAN, space only | 3,080 | 14.7 | 2,233 | 0.344 | 0.487 | 0.503 |
+| Grid cell × day | 5,265 | 47.2 | 37 | 0.572 | 0.080 | 0.115 |
+| HDBSCAN (min cluster 3, min samples 3) | 6,940 | 15.5 | 278 | 0.613 | 0.213 | 0.293 |
+
+- **Space only** joins every fire that ever burned at the same place: over a whole
+  year one "event" holds 185,123 detections (45% of the year) and the silhouette
+  is negative, i.e. in space-time most detections are closer to another event
+  than to their own. Time is needed to separate fires.
+- **Grid cell × day** cannot follow a fire across a cell edge or into the next
+  day: no event exceeds 47 detections, and half the detections are left alone.
+  Its silhouette is higher only because silhouette ignores noise and rewards
+  small compact groups.
+- **HDBSCAN** (run only on the block: scikit-learn's implementation does not
+  scale to a whole year, see above) splits ST-DBSCAN's large burning complexes
+  into denser sub-clusters: twice the events, a largest event of 278 instead of
+  739, the best silhouette, and moderate agreement (ARI 0.21–0.29). It is a
+  reasonable alternative where the question is about individual fire fronts
+  rather than burning complexes; it also uses a Euclidean space-time distance,
+  where ST-DBSCAN has separate radii.
+- **Silhouette alone cannot pick the method**: it is computed on clustered points
+  only, so a method that leaves more points as noise, or makes smaller groups,
+  scores higher. It is used here next to noise %, event sizes and ARI.
+
+#### Task 2: Isolation Forest vs baselines (test months, 2022-08 to 2026-08)
+
+**Proxy label.** No ground truth exists. As an independent stand-in, a test
+district-month is "proxy-anomalous" when **MODIS** (Terra + Aqua) saw at least
+10 detections in it and its MODIS z-score, computed like `z_n` from the same
+district and calendar month in earlier years, is at least 3. The model uses
+Suomi-NPP VIIRS only, so no MODIS detection is an input. 84 of the 45,521 test
+months (0.18%) are positive. MODIS detections per 100 Suomi-NPP detections stay
+between 12.5 and 18.5 in every year 2012–2026 (`b_detections_by_year.csv`), so
+the orbit drift of Terra and Aqua does not visibly bias the label in the test
+years.
+
+Every method flags its top 2% of test months (910); precision, recall and lift
+(precision ÷ 0.18% base rate) are at that cut.
+
+| Method | ROC-AUC | Average precision | Precision @2% | Recall @2% | Lift |
+|---|---:|---:|---:|---:|---:|
+| **Isolation Forest** (stored model, seed 42) | 0.941 | 0.121 | 0.040 | 0.43 | 21 |
+| Isolation Forest, `direction = 'high'` months only | 0.931 | 0.130 | 0.041 | 0.44 | 22 |
+| `z_n` (VIIRS z-score) | 0.930 | 0.112 | 0.067 | 0.73 | 36 |
+| `dev_log_n` percentile rule | 0.931 | 0.285 | 0.068 | 0.74 | 37 |
+| Local Outlier Factor, unique training rows | 0.793 | 0.005 | 0.001 | 0.01 | 0.6 |
+
+Isolation Forest over 5 further seeds (0–4): ROC-AUC 0.946 ± 0.003, average
+precision 0.160 ± 0.038, precision @2% 0.040 ± 0.001, recall @2% 0.433 ± 0.007.
+The flagged top 2% overlaps 80–84% with seed 42's (Jaccard); between the 5 seeds
+the mean overlap is 0.85. The ranking at the top is stable; average precision,
+which depends on the order of a few dozen positives, is not.
+
+- The forest **ranks** the proxy months best (highest ROC-AUC) but **flags** fewer
+  of them in its top 2% than the two one-feature rules: 36 against 61–62 of 84.
+  Its top 2% also holds "low" months and protected-area surges that are not a
+  count surge; restricting it to `high` months barely changes this.
+- The rules' advantage is partly built in: the proxy is a z-score of a fire
+  count, and `z_n` / `dev_log_n` are the same kind of score on a sensor that sees
+  the same fires. A label of this form favours them.
+- **LOF** does not work on these data: most months have no fire, so many
+  training points sit on top of each other. Fitted on all 94,758 training rows
+  its scores reach 1.3 × 10⁹ (no duplicate warning is raised), and its ROC-AUC
+  is 0.757; fitted on the 91,623 unique rows (the documented fix) the scores are
+  finite (max 8.2) but it still finds 1 of 84.
+- The earlier stand-in printed by the job (`z_n ≥ 3` on VIIRS itself, ROC-AUC
+  0.965) is not an evaluation: `z_n` is a model input.
+
+#### Limitations of the evaluation
+
+- **The proxy label is not ground truth.** MODIS and VIIRS see the same fires,
+  so agreement measures consistency between sensors and between scoring rules,
+  not whether a month was "really" anomalous. It covers only surges in the fire
+  count, not the protected-area or NDVI signals the forest also uses.
+- **84 positives**: average precision and precision @2% move by several points
+  with a handful of months (see the seed spread).
+- **Silhouette favours noise-heavy, fine-grained methods**; ARI against ST-DBSCAN
+  measures agreement with the chosen method, not correctness.
+- **HDBSCAN and part of the comparison use one 50,000-detection block** of the
+  burning season; other months or years may behave differently.
+- **LOF was fitted on unique rows** because duplicate zero-fire months make its
+  density estimates unstable; both variants are in `b_anomaly_metrics.csv`.
+- One fire year (2023/24) for task 1; numbers from the data of 2026-11-25.
 
 ### Limitations
 

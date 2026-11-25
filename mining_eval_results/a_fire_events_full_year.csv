@@ -1,0 +1,4 @@
+scope,method,detections,events,noise_pct,largest_event,median_event,silhouette,silhouette_sampled,silhouette_exact,note,ari_noise_as_singletons,ari_both_clustered
+fire year 2023/24,"ST-DBSCAN (1.5 km, 2 days, 3)",415226,26586,23.88,4697,5.0,0.4658,2000,2000,,1.0,1.0
+fire year 2023/24,"DBSCAN space only (1.5 km, 3)",415226,7624,3.23,185123,6.0,-0.5982,1961,1896,"5,054,361 neighbour pairs",0.0034,0.0038
+fire year 2023/24,1.5 km grid cell x local day (>= 3),415226,41556,48.41,47,4.0,0.5326,2000,2000,,0.0339,0.0483

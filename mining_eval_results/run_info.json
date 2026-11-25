@@ -1,0 +1,91 @@
+{
+  "run_at_utc": "2026-11-25T11:18:17+00:00",
+  "fact_active_fire_rows": 13576064,
+  "thai_dq_pass_rows": 4379616,
+  "last_date_key": 20260916,
+  "versions": {
+    "python": "3.12.0",
+    "numpy": "2.5.4",
+    "pandas": "3.1.1",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1"
+  },
+  "params": {
+    "seed": 42,
+    "stability_seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "flag_rate": 0.02,
+    "eps_km": 1.5,
+    "eps_days": 2.0,
+    "min_pts": 3,
+    "subset_start": 20240201,
+    "subset_n": 50000,
+    "max_space_pairs": 50000000,
+    "proxy_z": 3.0,
+    "proxy_min_n": 10,
+    "lof_neighbors": 20
+  },
+  "district_anomalies": {
+    "grid": {
+      "first_date": 20120120,
+      "last_date": 20260916,
+      "districts": 929,
+      "months": 175,
+      "detections": 2394865,
+      "detections_all_months": 2402014
+    },
+    "scored_rows": 140279,
+    "train_rows": 94758,
+    "test_rows": 45521,
+    "proxy_positive_test": 84,
+    "proxy_rule": "MODIS z >= 3.0 and >= 10 MODIS detections",
+    "flagged_top2pct": 910,
+    "reproduce": {
+      "stored_rows": 140279,
+      "unmatched": 0,
+      "max_abs_diff": 4.999841293762408e-07
+    },
+    "lof": {
+      "train_rows": 94758,
+      "unique_train_rows": 91623,
+      "duplicate_warning": false,
+      "nonfinite_scores": 0,
+      "max_abs_score_all_rows": 1339171254.5490115,
+      "max_abs_score_unique_rows": 8.233852201829144,
+      "unstable_on_all_rows": true,
+      "used": "unique training rows"
+    }
+  },
+  "fire_events": {
+    "fire_year": 2023,
+    "detections": 415226,
+    "full_year_space_only_pairs": 5054361,
+    "subset_first_date_key": 20240201,
+    "subset_last_date_key": 20240217,
+    "subset_detections": 50000,
+    "subset_space_only_pairs": 372657
+  },
+  "fire_event_seconds": {
+    "ST-DBSCAN (1.5 km, 2 days, 3)": [
+      1.4,
+      0.1
+    ],
+    "DBSCAN space only (1.5 km, 3)": [
+      1.6,
+      0.1
+    ],
+    "1.5 km grid cell x local day (>= 3)": [
+      0.1,
+      0.0
+    ],
+    "HDBSCAN (min cluster 3, min samples 3)": [
+      8.9
+    ]
+  },
+  "seconds": 66
+}
