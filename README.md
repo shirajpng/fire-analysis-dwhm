@@ -83,6 +83,17 @@ data-quality counts). The layout is described in
 
 ## The two mining jobs
 
+```
+data-extraction-scripts/   extraction: one script per source, lands files in raw/ (see extraction_readme.md)
+controllers/               ETL and mining jobs, one per step (table below)
+init-scripts/              database DDL, run in order 01 → 13 on a fresh database
+dags/airflow_dag.py        Airflow DAG: extraction, then steps 1–7 below, daily at 02:00
+docs/                      one document per ETL step, with counts for the report
+olap/                      the five OLAP queries, one .sql file each (docs/olap_queries.md)
+olap_query_results/        their results, query plans and benchmark.csv (written by olap_benchmark.py)
+report/                    final report (final_report.pdf / .html) and make_figures.py, which recreates its figures and numbers
+docker-compose.yml         PostGIS warehouse + Airflow
+```
 **1. Fire events (ST-DBSCAN).** One real fire is often seen several times, by
 several satellites and on several days. The job groups detections that are within
 1.5 km and 2 days of each other into one **fire event**. Isolated detections stay
@@ -126,6 +137,65 @@ python controllers/mine_fire_events.py
 python controllers/mine_district_anomalies.py
 ```
 
+- Table changes always go in a **new** numbered file (`12_….sql`), never into an
+  existing one, so existing databases can be brought up to date.
+- Every script is safe to run more than once (`IF NOT EXISTS`, guarded `ALTER`s).
+  Scripts 01–10 have been tested on a fresh database; 11–13 were applied to the
+  existing one.
+- **On a fresh database, the fact table's foreign keys and secondary indexes do not
+  exist yet.** `fact_active_fire` gets its primary key from script 10, but its
+  foreign keys to the six dimensions, the bridge's foreign keys and the five
+  secondary indexes are created by `load_dds.py`, on its first run (it drops and
+  recreates them around every bulk load).
+
+> **Never run `docker compose down -v`.** `-v` deletes the database volume, i.e.
+> the whole warehouse (13.6M fact rows plus everything in `stage`). `docker compose
+> down` or `stop` without `-v` is safe.
+
+## Running the pipeline
+
+Airflow runs steps 0–7 every day (see [With Airflow](#with-airflow) below). To
+run them by hand, run them from the repository root in this order. Each job runs
+in one transaction and is safe to rerun: it replaces its output (no duplicates)
+and logs the run in `meta.event_log`. Run times are from the current full dataset.
+
+| # | Command | Input → output | Time | Doc |
+|---|---|---|---:|---|
+| 0 | `data-extraction-scripts/run_all.sh` | sources → `raw/` | hours first time | [extraction_readme.md](extraction_readme.md) |
+| 1 | `python controllers/load_stage.py` | `raw/firms` → `stage.raw_firms_modis/viirs` (13,576,562 rows) | ~3 min | [etl_staging_reconciliation.md](docs/etl_staging_reconciliation.md) |
+| 2 | `python controllers/clean_stage.py` | → `stage.fire_detection_clean` (13,576,064) | ~7 min | [etl_cleaning.md](docs/etl_cleaning.md) |
+| 3a | `python controllers/load_reference.py` | `raw/boundaries`, `raw/firms_country` → GADM tables, `dds.dim_location` | ~30 s | [etl_location.md](docs/etl_location.md) |
+| 3b | `python controllers/locate_stage.py` | → `stage.fire_detection_location` | ~9 min | [etl_location.md](docs/etl_location.md) |
+| 4a | `python controllers/load_wdpa.py` | `raw/wdpa`, `raw/wdpa_historical` → `dds.dim_protected_area` (SCD2) | seconds | [etl_protected_area.md](docs/etl_protected_area.md) |
+| 4b | `python controllers/locate_protected_area.py` | → `stage.fire_detection_protected_area` + bridge | ~2 min | [etl_protected_area.md](docs/etl_protected_area.md) |
+| 5 | `python controllers/load_dds.py` | stage → `dds` star schema (13,576,064 fact rows) | ~4 min | [dds_star_schema.md](docs/dds_star_schema.md) |
+| 6a | `python controllers/load_ndvi.py` | `raw/ndvi` → `stage.raw_ndvi` (4,979,520 rows) | ~1.5 min | [etl_ndvi.md](docs/etl_ndvi.md) |
+| 6b | `python controllers/impute_ndvi.py` | → `stage.ndvi_clean` (3,108,620 rows, 938,242 imputed), `stage.ndvi_point` | ~3 min | [etl_ndvi.md](docs/etl_ndvi.md) |
+| 6c | `python controllers/load_ndvi_dds.py` | → `dds.fact_ndvi_district_month` (164,433 district-months) | ~35 s | [etl_ndvi.md](docs/etl_ndvi.md) |
+| 7a | `python controllers/mine_fire_events.py` | `dds` → `dds.ml_fire_event` (306,689 events) + detection and silhouette tables | ~4 min | [mining.md](docs/mining.md) |
+| 7b | `python controllers/mine_district_anomalies.py` | `dds` + NDVI → `dds.ml_district_month_anomaly` (142,137 district-months) | ~35 s | [mining.md](docs/mining.md) |
+| 8 | `python controllers/olap_benchmark.py` | `dds` → `olap_query_results/` (5 OLAP queries, timings, plans; read-only; not in Airflow) | ~8 min | [olap_queries.md](docs/olap_queries.md) |
+| 9 | `python report/make_figures.py` | `dds` → `report/figures/`, `report/results.json` (read-only; needs `pip install -r report/requirements.txt`; not in Airflow) | ~15 min | [final_report.pdf](report/final_report.pdf) |
+
+- `load_stage.py` is incremental (a file manifest skips files already loaded);
+  `--year 2020` loads one year as a test, `--full-reload` starts over.
+  `load_ndvi.py` is incremental in the same way.
+- Step 6 needs only the GADM tables of step 3a (for `impute_ndvi.py`), not the
+  fire data. Step 7b needs step 6c.
+- **Rerun everything downstream of a change.** The jobs check that their inputs are
+  current (e.g. `load_dds.py` stops if the location or protected-area table is
+  out of date), but they don't run the earlier steps for you.
+- The two big spatial joins set `enable_parallel_hash = off`: Docker gives the
+  container only 64 MB of `/dev/shm`, which a parallel hash join can exceed.
+- **Memory.** The heavy jobs read `DWH_WORK_MEM`, `DWH_MAINTENANCE_WORK_MEM` and
+  `DWH_PARALLEL_WORKERS` (defaults 256MB / 1GB / 8; `controllers/db_limits.py`).
+  On a 4 GB Docker VM with Airflow running, the defaults got Postgres killed for
+  running out of memory in `locate_stage.py`. Either stop Airflow while running
+  by hand (`docker compose stop airflow-webserver airflow-scheduler`), or export
+  lower values first. These settings change speed and memory use only, never
+  results.
+
+### With Airflow
 Each job is safe to rerun: it replaces its own output. The database runs on
 `localhost:5432`, name `fire_dwh`, user `dwh_admin`, password `admin123` (local
 development values only).
