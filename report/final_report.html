@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Final Report: Fire Data Warehouse and Mining for Thailand</title>
+<style>
+  @page { size: letter; margin: 0.75in 0.625in 1in 0.625in; }
+  body { font-family: "Times New Roman", Times, serif; font-size: 10pt; line-height: 1.18; margin: 0; text-align: justify; hyphens: auto; }
+  .front { text-align: center; margin-bottom: 14pt; }
+  h1 { font-size: 22pt; font-weight: normal; margin: 0 0 10pt; line-height: 1.1; }
+  .authors { font-size: 10pt; }
+  .authors span { display: inline-block; margin: 0 18pt; }
+  .cols { column-count: 2; column-gap: 0.25in; }
+  .abstract, .keywords { font-size: 9pt; font-weight: bold; }
+  .abstract i, .keywords i { font-weight: bold; }
+  h2 { font-size: 10pt; font-weight: normal; font-variant: small-caps; text-align: center; margin: 10pt 0 4pt; break-after: avoid; }
+  h3 { font-size: 10pt; font-weight: normal; font-style: italic; margin: 6pt 0 2pt; break-after: avoid; }
+  p { margin: 0 0 4pt; text-indent: 1em; }
+  p.ni { text-indent: 0; }
+  ul, ol { margin: 0 0 4pt; padding-left: 1.4em; }
+  .eq { text-align: center; margin: 4pt 0; text-indent: 0; font-style: italic; }
+  .eq span.n { float: right; font-style: normal; }
+  figure { margin: 6pt 0; break-inside: avoid; text-align: center; }
+  figure img { width: 100%; }
+  figure.wide { column-span: all; }
+  figure.wide img { width: 80%; }
+  figcaption { font-size: 8pt; text-align: justify; margin-top: 2pt; }
+  table { border-collapse: collapse; font-size: 8pt; margin: 4pt auto 8pt; break-inside: avoid; }
+  .tcap { font-size: 8pt; font-variant: small-caps; text-align: center; margin: 6pt 0 2pt; text-indent: 0; break-after: avoid; }
+  th, td { padding: 1pt 4pt; text-align: left; vertical-align: top; }
+  td.r, th.r { text-align: right; white-space: nowrap; }
+  td.d { white-space: nowrap; }
+  .algo { border-top: 1px solid #000; border-bottom: 1px solid #000; padding: 2pt 0; margin: 6pt 0; font-size: 9pt; break-inside: avoid; }
+  .algo p { text-indent: 0; margin: 0 0 1pt; }
+  .algo ol { margin: 0; }
+  h2.app { column-span: none; }
+  thead tr { border-top: 1px solid #000; border-bottom: 1px solid #000; }
+  tbody tr:last-child { border-bottom: 1px solid #000; }
+  pre { font-size: 7.5pt; white-space: pre-wrap; margin: 2pt 0 6pt; break-inside: avoid; }
+  .refs p { font-size: 8pt; text-indent: -1.6em; padding-left: 1.6em; margin-bottom: 2pt; }
+  code { font-size: 8.5pt; }
+</style>
+</head>
+<body>
+
+<div class="front">
+<h1>A Data Warehouse and Data Mining System<br>for Active Fires in Thailand</h1>
+<div class="authors">
+<span>Shiraj Pradhanang</span><span>Shabirullah Azizi</span><span>Benjamin Fenelon</span><br>
+<i>Faculty of ICT, Mahidol University, Thailand</i><br>
+ITCS544 Data Mining and Data Warehousing, Term 1/2026<br>
+Code: https://github.com/shirajpng/fire-analysis-dwhm
+</div>
+</div>
+
+<div class="cols">
+
+<p class="ni abstract"><i>Abstract</i>&mdash;Thailand has hundreds of thousands of satellite fire detections every year, but a detection is not a fire, and a busy month is not necessarily an unusual one. We built a system that collects NASA fire detections, cleans them, places each one in a district and, where it applies, a protected area, and stores them in a star-schema data warehouse. On top of the warehouse we run two data mining tasks. The first groups detections that are close in space and time into fire events using ST-DBSCAN, turning 4.39 million detections into 306,926 events. The second uses an Isolation Forest to find district-months that burned unlike their own history, using fire counts and the vegetation state of the month before. We compare both methods with simple baselines, explain the anomaly model with SHAP values and a small rule tree, and show that the whole pipeline is reproducible with Docker and a single Airflow DAG.</p>
+
+<p class="ni keywords"><i>Index Terms</i>&mdash;data warehouse, ETL, active fire, clustering, ST-DBSCAN, anomaly detection, Isolation Forest, SHAP</p>
+
+<h2>I. Introduction</h2>
+
+<p>Every dry season, fires burn across northern and western Thailand. Many of them are in national parks and wildlife sanctuaries. NASA's Fire Information for Resource Management System (FIRMS) records each fire pixel seen by the MODIS and VIIRS satellite sensors [1]. This record is free and long, but it is hard to use directly. The same fire is seen by several satellites and on several overpasses, the files come in different formats, and nothing in a detection says which district or park it is in.</p>
+
+<p>Our goal was to turn this raw record into something people can ask questions of. We asked three research questions:</p>
+<ul>
+<li><b>RQ1:</b> Can individual detections be grouped into fire events in a way that is stable and sensible?</li>
+<li><b>RQ2:</b> What share of fires in Thailand burn inside protected areas, and how does it change over time?</li>
+<li><b>RQ3:</b> Which districts, in which months, burned in a way that their own history does not explain?</li>
+</ul>
+
+<p><b>Challenges.</b> The main challenges were: (1) volume, with 13.6 million detections in the study box; (2) double counting, since one fire appears many times; (3) a changing set of satellites, so raw counts rise over time for reasons that have nothing to do with fire; (4) protected-area boundaries that change, so a fire must be matched to the park as it was on that day; and (5) no labelled data, so there is no ground truth to train or test the mining against.</p>
+
+<p><b>Contributions.</b></p>
+<ul>
+<li>A daily, fully automated pipeline from four public sources into a PostGIS star schema, with checks that roll a step back if its result is wrong.</li>
+<li>A memory-safe ST-DBSCAN that clusters a full fire year (about 400,000 detections) in seconds and acts as cross-satellite deduplication.</li>
+<li>An Isolation Forest that compares each district-month with that district's own past, using one consistent satellite and the vegetation state (NDVI) of the month before.</li>
+<li>An evaluation without labels: parameter sweeps, silhouette scores, a time-based hold-out with rolling-origin cross-validation, baselines, SHAP values and extracted rules.</li>
+</ul>
+
+<h2>II. Related Work</h2>
+
+<p><b>Fire data.</b> FIRMS [1] is the standard global record of active fires. Each detection marks a pixel that was burning at the moment a satellite passed. Most published work either maps these points directly or adds them up on a grid. Both count one fire many times when several satellites see it.</p>
+
+<p><b>Spatial data warehouses.</b> Kimball's dimensional model [11] separates measurements (facts) from their context (dimensions). Adding geometry to dimensions, as PostGIS allows, lets one query a fact by any region it falls in. Our design follows this approach, with one change: protected areas are a slowly changing dimension, because their boundaries and status change over time.</p>
+
+<p><b>Clustering in space and time.</b> DBSCAN [5] finds clusters of any shape and does not need the number of clusters in advance, which suits fires. ST-DBSCAN [6] extends it with a separate time radius. Its density-based successor HDBSCAN needs more time than is practical for hundreds of thousands of points per year in the scikit-learn version, so we did not use it.</p>
+
+<p><b>Anomaly detection.</b> The Isolation Forest [8] is fast, needs no labels and works well with many features of different kinds. The Local Outlier Factor [10] compares each point's density with its neighbours' and is a common baseline. SHAP values [9] explain each prediction of a tree model as a sum of feature contributions.</p>
+
+<h2>III. System Architecture</h2>
+
+<figure class="wide">
+<img src="figures/architecture.svg" alt="architecture">
+<figcaption>Fig. 1. End-to-end architecture. Data moves left to right; every box is a separate, rerunnable step.</figcaption>
+</figure>
+
+<p>Fig. 1 shows the whole system. It has four layers: extraction, staging (ETL), the warehouse, and mining. All of it runs in Docker, and Apache Airflow runs every step once a day.</p>
+
+<h3>A. Data Sources</h3>
+
+<p class="tcap">Table I<br>Data Sources</p>
+<table>
+<thead><tr><th>Source</th><th>Content</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>NASA FIRMS [1]</td><td>MODIS + VIIRS fire pixels, 2012&ndash;2026</td><td>facts</td></tr>
+<tr><td>GADM 4.1 [2]</td><td>country, province, district borders</td><td>location</td></tr>
+<tr><td>WDPA [3]</td><td>protected areas, monthly history</td><td>parks (SCD2)</td></tr>
+<tr><td>MOD13Q1 [4]</td><td>16-day NDVI, 250 m</td><td>vegetation</td></tr>
+</tbody>
+</table>
+
+<p>Extraction scripts download each source into a raw folder and record every file in a manifest. They are incremental: after the first download, a daily run only fetches what is new.</p>
+
+<h3>B. ETL</h3>
+
+<p>The staging layer has one job per step. Each job reads the previous step's table, writes its own, and runs in a single database transaction. Before committing, it checks its own result (for example, that row counts reconcile and no keys are orphaned). If a check fails, nothing is written. Every run is logged in <code>meta.event_log</code>.</p>
+
+<p class="tcap">Table II<br>ETL Steps (Nightly Run of 2 December 2026)</p>
+<table>
+<thead><tr><th>Step</th><th>What it does</th><th>Rows out</th></tr></thead>
+<tbody>
+<tr><td>load_stage</td><td>load raw FIRMS files</td><td class="r">13.60 M</td></tr>
+<tr><td>clean_stage</td><td>cast types, unify sensors, remove duplicates, flag bad rows</td><td class="r">13,600,794</td></tr>
+<tr><td>locate_stage</td><td>point-in-polygon with GADM districts</td><td>4,430,984 in Thailand</td></tr>
+<tr><td>load_wdpa</td><td>protected areas as SCD Type 2</td><td>489 versions</td></tr>
+<tr><td>locate_protected_area</td><td>match fire to park valid on that date</td><td>1,279,583 in a park</td></tr>
+<tr><td>load_dds</td><td>build star schema</td><td>13,600,794 facts</td></tr>
+<tr><td>NDVI (3 steps)</td><td>load, fill cloud gaps, average per district-month</td><td class="r">165,362</td></tr>
+</tbody>
+</table>
+
+<p class="tcap">Table III<br>Examples of Built-In Checks</p>
+<table>
+<thead><tr><th>Step</th><th>Check before commit</th></tr></thead>
+<tbody>
+<tr><td>load_stage</td><td>rows loaded = rows in the files of the manifest</td></tr>
+<tr><td>clean_stage</td><td>no duplicate detection id; rows in = rows out + removed</td></tr>
+<tr><td>locate_stage</td><td>every detection gets exactly one location class</td></tr>
+<tr><td>load_wdpa</td><td>no two versions of a park overlap in time</td></tr>
+<tr><td>load_dds</td><td>no orphan keys; fact totals = clean table totals</td></tr>
+<tr><td>mining</td><td>every input row scored once; sizes and flags add up</td></tr>
+</tbody>
+</table>
+
+<p>Two design choices matter most. First, bad rows are <i>flagged</i>, not deleted, so analysts can see what was excluded (128,042 rows, mostly gas flares, industrial heat sources and offshore platforms). Second, protected areas are stored as a slowly changing dimension (Type 2): a fire in 2015 is matched to the park boundary and status that applied in 2015, not today's.</p>
+
+<h3>C. Data Warehouse</h3>
+
+<p>The warehouse is a star schema in PostgreSQL 16 with PostGIS 3.4. The fact table <code>fact_active_fire</code> has one row per detection (13.6 million rows) with its fire radiative power (FRP, a measure of fire intensity), brightness and position. As Fig. 2 shows, it links to six dimensions: date (with the Thai season and the August&ndash;July fire year), time of day, location (district &rarr; province &rarr; country), satellite and instrument, protected area, and a small &ldquo;junk&rdquo; dimension of quality flags. A bridge table handles fires that lie in more than one park. The fact table is partitioned by year, so queries on one year read only one partition.</p>
+
+<figure>
+<img src="figures/schema.svg" alt="star schema">
+<figcaption>Fig. 2. Star schema. The fact table links to six dimensions; a bridge table records fires that fall in more than one protected area. Numbers are row counts.</figcaption>
+</figure>
+
+<p class="tcap">Table IV<br>OLAP Query Benchmark (Median of 5 Warm Runs)</p>
+<table>
+<thead><tr><th>Query</th><th>Operation</th><th>Rows</th><th>Time (s)</th></tr></thead>
+<tbody>
+<tr><td>Q1</td><td>roll-up: fire year &gt; province &gt; district</td><td class="r">15,149</td><td class="r">17.9</td></tr>
+<tr><td>Q2</td><td>dice: park share by year and season</td><td class="r">64</td><td class="r">10.5</td></tr>
+<tr><td>Q3</td><td>bridge: top 10 parks</td><td class="r">10</td><td class="r">2.1</td></tr>
+<tr><td>Q4</td><td>pivot: sensor &times; confidence &times; day/night</td><td class="r">9</td><td class="r">11.8</td></tr>
+<tr><td>Q5</td><td>slice: Chiang Mai 2024, pruned</td><td class="r">97</td><td class="r">0.4</td></tr>
+<tr><td>Q5u</td><td>same slice, not pruned</td><td class="r">97</td><td class="r">8.6</td></tr>
+</tbody>
+</table>
+
+<p>Five OLAP queries (roll-up, dice, slice, pivot and a bridge query) were benchmarked. Table IV shows the results. The slowest, a roll-up over the whole table, took 18 s. A slice that lets the database skip all but one yearly partition took 0.4 s, against 8.6 s for the same query written so that it cannot skip any. They answer RQ2: <b>25.3% of Thai fire detections fall inside a designated protected area</b>.</p>
+
+<h3>D. Mining Layer and Orchestration</h3>
+
+<p>The two mining jobs read only from the star schema and write their results back into it as <code>ml_*</code> tables, so their output can be joined to any dimension and used in OLAP queries. The Airflow DAG runs 21 tasks in order: 9 extraction tasks, 7 ETL tasks, 3 NDVI tasks and the 2 mining tasks. A failed source stops loading rather than silently loading stale data.</p>
+
+<p>Because the mining output lives in the warehouse, it can be sliced like any other fact. For example, the number of fire events per province and fire year is one query:</p>
+<pre>SELECT d.fire_year_label, l.province_name,
+       count(*) AS events
+  FROM dds.ml_fire_event e
+  JOIN dds.dim_date d ON d.date_key = e.start_date_key
+  JOIN dds.dim_location l USING (location_key)
+ GROUP BY 1, 2 ORDER BY 1, 3 DESC;</pre>
+
+<h2>IV. Data Mining Design</h2>
+
+<h3>A. Task 1: Fire Events with ST-DBSCAN (RQ1)</h3>
+
+<p>DBSCAN [5] groups points that are packed closely together and leaves isolated points as noise. ST-DBSCAN [6] uses two radii, one for space and one for time. Let detection <i>i</i> have ground position <b>p</b><sub><i>i</i></sub> (metres, UTM zone 47N) and time <i>t</i><sub><i>i</i></sub> (days). Its neighbourhood is</p>
+
+<p class="eq">N(i) = { j : ||<b>p</b><sub>i</sub> &minus; <b>p</b><sub>j</sub>|| &le; &epsilon;<sub>s</sub> and |t<sub>i</sub> &minus; t<sub>j</sub>| &le; &epsilon;<sub>t</sub> }<span class="n">(1)</span></p>
+
+<p class="ni">with &epsilon;<sub>s</sub> = 1.5 km and &epsilon;<sub>t</sub> = 2 days. A detection is a <i>core point</i> if |N(<i>i</i>)| &ge; <i>MinPts</i> = 3 (itself included). Core points that are neighbours belong to the same event; an event is a connected component of the graph of core&ndash;core neighbours. A non-core point next to a core point joins the event of its nearest core point (a <i>border</i> point). Everything else is noise.</p>
+
+<div class="algo">
+<p><b>Algorithm 1:</b> ST-DBSCAN for one fire year</p>
+<p><i>Input:</i> detections sorted by time; &epsilon;<sub>s</sub>, &epsilon;<sub>t</sub>, <i>MinPts</i></p>
+<ol>
+<li>Scale positions by &epsilon;<sub>s</sub> and times by &epsilon;<sub>t</sub>, so both radii become 1.</li>
+<li>For each slab of 10,000 detections, build a KD-tree over the slab and the later points within one time unit, and list all neighbour pairs (Eq. 1).</li>
+<li>Count neighbours; mark core points (count &ge; <i>MinPts</i>).</li>
+<li>Join core&ndash;core pairs in a graph; each connected component is one event.</li>
+<li>Give each non-core point with a core neighbour the event of its nearest core point.</li>
+<li>Label the rest as noise; number events in order of start time.</li>
+</ol>
+</div>
+
+<p>Each fire year is clustered on its own. The neighbour search uses a KD-tree over time-ordered slabs of 10,000 detections, so memory stays small. We checked the result against a brute-force DBSCAN on 3,000 points: it was identical.</p>
+
+<p><b>Quality measure.</b> With no labels, we use the silhouette coefficient [7]. For a point <i>i</i>, let <i>a</i>(<i>i</i>) be its mean distance to the other points of its event, and <i>b</i>(<i>i</i>) its mean distance to the points of the nearest other event. Then</p>
+
+<p class="eq">s(i) = (b(i) &minus; a(i)) / max{a(i), b(i)}<span class="n">(2)</span></p>
+
+<p class="ni">Values near 1 mean well-separated events. Distances are measured in a scaled space where one unit is 1.5 km or 2 days. We compute it exactly for 2,000 sampled points per fire year.</p>
+
+<h3>B. Task 2: Unusual Burning with Isolation Forest (RQ3)</h3>
+
+<p>The unit is one district in one month: 929 districts &times; 153 complete months = 142,137 rows. To avoid the satellite problem, we count only Suomi-NPP VIIRS, the one sensor that covers the whole period.</p>
+
+<p><b>Feature extraction.</b> For district <i>d</i> and month <i>m</i>, let <i>x</i> = log(1 + <i>n</i>), where <i>n</i> is the detection count. Using only the <i>K</i> earlier years of the same calendar month (never the month itself or later), we compute</p>
+
+<p class="eq">&mu;<sub>d,m</sub> = (1/K) &Sigma;<sub>k=1..K</sub> x<sub>d,m&minus;12k</sub>,&nbsp;&nbsp; &Delta; = x<sub>d,m</sub> &minus; &mu;<sub>d,m</sub><span class="n">(3)</span></p>
+<p class="eq">z<sub>d,m</sub> = &Delta; / max(&sigma;<sub>d,m</sub>, 0.5)<span class="n">(4)</span></p>
+
+<p class="ni">where &sigma; is the standard deviation over the same earlier years (floored at 0.5 so a quiet district does not explode the score). Table V lists all 14 features.</p>
+
+<p class="tcap">Table V<br>Features of the Anomaly Model</p>
+<table>
+<thead><tr><th>Feature</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>log_n, log_n_pa</td><td>log count; log count inside parks</td></tr>
+<tr><td>log_frp_sum, log_frp_max</td><td>log total and peak intensity</td></tr>
+<tr><td>pa_share, night_share</td><td>share in parks; share at night</td></tr>
+<tr><td>expected_log_n</td><td>&mu; in (3): what history predicts</td></tr>
+<tr><td>dev_log_n, dev_log_n_pa, dev_log_frp_sum</td><td>&Delta; in (3) for count, park count, FRP</td></tr>
+<tr><td>z_n</td><td>(4)</td></tr>
+<tr><td>lag1_log_n</td><td>log count of the month before</td></tr>
+<tr><td>ndvi_lag1</td><td>vegetation greenness the month before</td></tr>
+<tr><td>dev_ndvi_lag1</td><td>same, minus its usual value</td></tr>
+</tbody>
+</table>
+
+<p>NDVI is taken from the month <i>before</i>, because fire itself lowers NDVI. Using the same month would let the result leak into the input.</p>
+
+<p><b>Model.</b> An Isolation Forest [8] builds random trees that split on a random feature at a random value. Unusual points are isolated after fewer splits. If <i>h</i>(<i>x</i>) is the number of splits needed to isolate <i>x</i>, the anomaly score is</p>
+
+<p class="eq">s(x, &psi;) = 2<sup>&minus;E[h(x)] / c(&psi;)</sup><span class="n">(5)</span></p>
+<p class="eq">c(&psi;) = 2H(&psi; &minus; 1) &minus; 2(&psi; &minus; 1)/&psi;<span class="n">(6)</span></p>
+
+<p class="ni">where &psi; is the subsample size per tree (256), <i>H</i> is the harmonic number, and <i>c</i>(&psi;) is the average path length of an unsuccessful search in a binary tree, used to normalise. Scores near 1 are anomalies. We use 200 trees, a fixed seed, and set the threshold so that 2% of the training months are flagged (the <i>contamination</i>).</p>
+
+<div class="algo">
+<p><b>Algorithm 2:</b> Scoring district-months</p>
+<ol>
+<li>Count Suomi-NPP detections per district and month; fill months without fire with 0.</li>
+<li>Compute the 14 features of Table V, using only earlier years for the history-based ones.</li>
+<li>Fit 200 isolation trees, each on 256 random training rows.</li>
+<li>Score every row with Eq. (5); set the threshold at the 98th percentile of training scores.</li>
+<li>Flag rows above it; record the direction (more or less than expected) and the feature furthest from normal.</li>
+</ol>
+</div>
+
+<h3>C. Feature Selection</h3>
+
+<p>Features were chosen by reasoning first and then checked by experiment, not by an automatic search, because there are no labels to optimise against. We (1) dropped all counts that pool satellites; (2) log-transformed counts and FRP because they are heavily skewed; (3) kept only features computed from the past; and (4) tested the NDVI features with an ablation (with and without them, Section V-D). SHAP values (Section V-F) confirm which features the model actually uses.</p>
+
+<h3>D. Hyperparameter Tuning</h3>
+
+<p>For ST-DBSCAN we swept &epsilon;<sub>s</sub> &isin; {0.75, 1, 1.5, 2} km, &epsilon;<sub>t</sub> &isin; {1, 2, 5} days and <i>MinPts</i> &isin; {2, 3, 5} on fire year 2023/24. We chose values with a physical meaning: 1.5 km covers two touching MODIS pixels (1 km) and several VIIRS pixels (375 m), and 2 days bridges one day with no overpass or with cloud. With 5 days, separate fires chain together and the largest event more than doubles in size.</p>
+
+<p>For the Isolation Forest we searched a grid of number of trees {100, 200, 400}, subsample size {256, 1024, 4096} and contamination {0.01, 0.02, 0.05}. Since there are no labels, each setting was judged by stability: how closely its ranking matches a 1,000-tree forest (Spearman &rho;), whether the share flagged on unseen months stays near the target, and agreement with a simple rule.</p>
+
+<h3>E. Validation Strategy</h3>
+
+<p>Random K-fold cross-validation would let the model see the future, so we split by time. The main model is trained on months before August 2022 (94,758 rows) and tested on the 47,379 rows after. We also run <b>rolling-origin cross-validation</b>: for each fire year from 2019/20 to 2024/25, train on everything before it and test on that year. Without labels, the test measures are: (a) the share flagged on unseen months, which should stay near the 2% target if the model has not drifted; and (b) agreement with a stand-in rule, &ldquo;<i>z</i> &ge; 3 and at least 10 detections&rdquo;. Because <i>z</i> is itself a feature, (b) measures agreement, not accuracy.</p>
+
+<h2>V. Experimental Evaluation</h2>
+
+<p><b>Setup.</b> Apple M3 laptop, 8 GB RAM, Docker with a 4 GB virtual machine, PostgreSQL 16.4, PostGIS 3.4.3, Python 3.13, scikit-learn 1.9. All numbers come from the warehouse after the nightly run of 2 December 2026 and are produced by <code>report/make_figures.py</code>.</p>
+
+<h3>A. Training Curves</h3>
+
+<figure class="wide">
+<img src="figures/curves.svg" alt="curves">
+<figcaption>Fig. 3. Training curves. Neither method minimises a loss, so these take the place of loss curves. (a) Isolation Forest: agreement with a 1,000-tree forest and with the z-rule as trees are added. (b) ST-DBSCAN: share of detections left as noise for each radius.</figcaption>
+</figure>
+
+<p>Fig. 3(a) shows that the forest's ranking settles quickly. With 100 trees it agrees with a 1,000-tree forest at &rho; = 0.994, and with 200 trees (our choice) at &rho; = 0.997. Agreement with the z-rule stays between 0.95 and 0.97 from 25 trees on. Fig. 3(b) shows that a larger radius, in space or in time, always leaves fewer detections as noise. A lower noise share is not better in itself: past a point, separate fires start to chain into one event (Section V-D).</p>
+
+<p class="tcap">Table VI<br>Isolation Forest Settings (Contamination 2%)</p>
+<table>
+<thead><tr><th>Trees</th><th>&psi;</th><th>Flagged, unseen</th><th>AUC vs. rule</th><th>&rho; vs. 1,000 trees</th></tr></thead>
+<tbody><tr><td class="r">100</td><td class="r">256</td><td class="r">1.94%</td><td class="r">0.963</td><td class="r">0.994</td></tr><tr><td class="r">100</td><td class="r">1024</td><td class="r">1.95%</td><td class="r">0.971</td><td class="r">0.992</td></tr><tr><td class="r">100</td><td class="r">4096</td><td class="r">1.85%</td><td class="r">0.973</td><td class="r">0.991</td></tr><tr><td class="r">200</td><td class="r">256</td><td class="r">1.99%</td><td class="r">0.965</td><td class="r">0.997</td></tr><tr><td class="r">200</td><td class="r">1024</td><td class="r">1.87%</td><td class="r">0.971</td><td class="r">0.996</td></tr><tr><td class="r">200</td><td class="r">4096</td><td class="r">1.91%</td><td class="r">0.972</td><td class="r">0.994</td></tr><tr><td class="r">400</td><td class="r">256</td><td class="r">1.96%</td><td class="r">0.966</td><td class="r">0.999</td></tr><tr><td class="r">400</td><td class="r">1024</td><td class="r">1.87%</td><td class="r">0.971</td><td class="r">0.997</td></tr><tr><td class="r">400</td><td class="r">4096</td><td class="r">1.88%</td><td class="r">0.973</td><td class="r">0.995</td></tr></tbody>
+</table>
+
+<p>Table VI shows the tuning grid. Larger subsamples agree slightly more with the rule (0.973 against 0.965) but rank a little less stably. The differences are small, so we kept the standard &psi; = 256 [8] with 200 trees. The contamination only moves the threshold, not the ranking: at 1%, 2% and 5% the share flagged on unseen months was 1.00%, 1.99% and 4.71%, each close to its target.</p>
+
+<p class="tcap">Table VII<br>Rolling-Origin Cross-Validation</p>
+<table>
+<thead><tr><th>Test fire year</th><th>Train rows</th><th>Flagged</th><th>AUC vs. rule</th></tr></thead>
+<tbody><tr><td>2019/20</td><td class="r">61,314</td><td class="r">3.6%</td><td class="r">0.963</td></tr><tr><td>2020/21</td><td class="r">72,462</td><td class="r">1.7%</td><td class="r">0.945</td></tr><tr><td>2021/22</td><td class="r">83,610</td><td class="r">1.2%</td><td class="r">0.911</td></tr><tr><td>2022/23</td><td class="r">94,758</td><td class="r">2.5%</td><td class="r">0.955</td></tr><tr><td>2023/24</td><td class="r">105,906</td><td class="r">2.0%</td><td class="r">0.974</td></tr><tr><td>2024/25</td><td class="r">117,054</td><td class="r">1.3%</td><td class="r">0.945</td></tr></tbody>
+</table>
+
+<p>Table VII shows the rolling-origin cross-validation. Over six test years the share flagged averages 2.0% (range 1.2&ndash;3.6%) and agreement with the rule averages 0.95. The year-to-year changes follow real burning: 2019/20 was a severe fire year and gets the most flags; 2020/21 and 2021/22 were quiet and get the fewest. So the model is not drifting as the record gets longer.</p>
+
+<h3>B. Clustering Results (RQ1)</h3>
+
+<p>Across all 16 fire years, ST-DBSCAN turned <b>4,391,905</b> Thai detections into <b>306,926 fire events</b>. 31.4% of detections were isolated (noise). A typical event has 4 detections and lasts about a day (1.21 days on average); the largest has 6,794. 218,545 events (71.2%) were seen by more than one satellite, which shows the clustering also removes double counting. 72,319 events (23.6%) touch a protected area.</p>
+
+<p class="tcap">Table VIII<br>Fire Events by Size</p>
+<table>
+<thead><tr><th>Detections</th><th class="r">Events</th><th class="r">Mean days</th><th class="r">Mean km</th><th class="r">In a park</th></tr></thead>
+<tbody>
+<tr><td>3&ndash;4</td><td class="r">163,152</td><td class="r">0.5</td><td class="r">0.9</td><td class="r">16.8%</td></tr>
+<tr><td>5&ndash;9</td><td class="r">89,494</td><td class="r">1.1</td><td class="r">1.7</td><td class="r">24.1%</td></tr>
+<tr><td>10&ndash;49</td><td class="r">47,499</td><td class="r">2.8</td><td class="r">3.7</td><td class="r">39.7%</td></tr>
+<tr><td>50&ndash;499</td><td class="r">6,515</td><td class="r">7.4</td><td class="r">10.0</td><td class="r">64.5%</td></tr>
+<tr><td>500+</td><td class="r">266</td><td class="r">18.1</td><td class="r">30.6</td><td class="r">92.9%</td></tr>
+</tbody>
+</table>
+
+<p>Table VIII shows how events differ by size. Most events are small and short: half have only 3 or 4 detections and last less than a day. Only 266 events have 500 or more detections, but they last 18 days on average, and 93% of them involve a protected area.</p>
+
+<p>The overall silhouette is <b>0.525</b>, which means events are reasonably well separated. It depends strongly on the season: 0.836 in the rainy season, 0.677 in the cool season and 0.458 in the hot season. When burning is dense, events touch each other and a point is often almost as close to the next event as to its own.</p>
+
+<figure class="wide">
+<img src="figures/per_year.svg" alt="per year">
+<figcaption>Fig. 4. Results per fire year (August&ndash;July). (a) Fire events. (b) Mean silhouette of the events. (c) District-months flagged as anomalous. The partial first and last years are left out.</figcaption>
+</figure>
+
+<p>Fig. 4 shows the results year by year. Event counts jump in 2018/19, around when a second VIIRS satellite was added, and stay high in the bad fire years. The silhouette is lowest in 2025/26 (0.27), the year with the largest burning complexes. The anomaly flags in Fig. 4(c) come from one satellite only, so they are not affected by new satellites, and they peak in the known severe years 2015/16 and 2019/20.</p>
+
+<p class="tcap">Table IX<br>Fire Events per Fire Year</p>
+<table>
+<thead><tr><th>Fire year</th><th class="r">Detections</th><th class="r">Events</th><th class="r">Det. per event</th><th class="r">Silhouette</th></tr></thead>
+<tbody><tr><td>2011/12 (partial)</td><td class="r">176,892</td><td class="r">13,817</td><td class="r">12.8</td><td class="r">0.492</td></tr><tr><td>2012/13</td><td class="r">228,576</td><td class="r">18,302</td><td class="r">12.5</td><td class="r">0.564</td></tr><tr><td>2013/14</td><td class="r">222,744</td><td class="r">17,315</td><td class="r">12.9</td><td class="r">0.525</td></tr><tr><td>2014/15</td><td class="r">219,615</td><td class="r">17,774</td><td class="r">12.4</td><td class="r">0.602</td></tr><tr><td>2015/16</td><td class="r">264,601</td><td class="r">20,635</td><td class="r">12.8</td><td class="r">0.534</td></tr><tr><td>2016/17</td><td class="r">149,950</td><td class="r">12,394</td><td class="r">12.1</td><td class="r">0.606</td></tr><tr><td>2017/18</td><td class="r">152,489</td><td class="r">11,136</td><td class="r">13.7</td><td class="r">0.514</td></tr><tr><td>2018/19</td><td class="r">480,182</td><td class="r">34,123</td><td class="r">14.1</td><td class="r">0.459</td></tr><tr><td>2019/20</td><td class="r">498,843</td><td class="r">34,337</td><td class="r">14.5</td><td class="r">0.481</td></tr><tr><td>2020/21</td><td class="r">246,392</td><td class="r">17,634</td><td class="r">14.0</td><td class="r">0.512</td></tr><tr><td>2021/22</td><td class="r">118,474</td><td class="r">9,021</td><td class="r">13.1</td><td class="r">0.685</td></tr><tr><td>2022/23</td><td class="r">389,718</td><td class="r">24,487</td><td class="r">15.9</td><td class="r">0.397</td></tr><tr><td>2023/24</td><td class="r">415,226</td><td class="r">26,586</td><td class="r">15.6</td><td class="r">0.473</td></tr><tr><td>2024/25</td><td class="r">336,031</td><td class="r">23,255</td><td class="r">14.4</td><td class="r">0.518</td></tr><tr><td>2025/26</td><td class="r">482,436</td><td class="r">25,584</td><td class="r">18.9</td><td class="r">0.268</td></tr><tr><td>2026/27 (partial)</td><td class="r">9,736</td><td class="r">526</td><td class="r">18.5</td><td class="r">0.764</td></tr></tbody>
+</table>
+
+<p>Table IX gives the same numbers in full. The ratio of detections to events is fairly steady, between about 12 and 19, which suggests the clustering behaves the same way in quiet and busy years.</p>
+
+<figure>
+<img src="figures/event_map.svg" alt="event map">
+<figcaption>Fig. 5. Centres of all 306,926 fire events. Events with 50 or more detections are drawn larger; red ones touch a protected area.</figcaption>
+</figure>
+
+<p class="tcap">Table X<br>The Five Largest Fire Events</p>
+<table>
+<thead><tr><th>Protected area</th><th>Province</th><th>Start</th><th>Days</th><th>km</th><th>Detections</th></tr></thead>
+<tbody>
+<tr><td>Lum Nam Pai</td><td>Mae Hong Son</td><td class="d">2026-03</td><td class="r">29</td><td class="r">80</td><td class="r">6,794</td></tr>
+<tr><td>Salawin</td><td>Mae Hong Son</td><td class="d">2019-03</td><td class="r">29</td><td class="r">86</td><td class="r">6,274</td></tr>
+<tr><td>Mae Wong</td><td>Nakhon Sawan</td><td class="d">2026-03</td><td class="r">27</td><td class="r">55</td><td class="r">5,516</td></tr>
+<tr><td>Salawin</td><td>Mae Hong Son</td><td class="d">2026-03</td><td class="r">28</td><td class="r">67</td><td class="r">5,321</td></tr>
+<tr><td>Huai Kha Khaeng</td><td>Uthai Thani</td><td class="d">2019-02</td><td class="r">27</td><td class="r">56</td><td class="r">5,253</td></tr>
+</tbody>
+</table>
+
+<p><b>Cluster centroids.</b> Fig. 5 plots the centre of every event. Small events are spread over the whole country, mostly farmland in the north-east and centre. The large events sit in the mountains along the western and northern border, and nearly all of them touch a protected area. Table X shows that the five largest are all month-long burning complexes in a park, starting in February or March. They are best read as a burning landscape rather than one fire.</p>
+
+<h3>C. Confusion Matrices</h3>
+
+<figure>
+<img src="figures/confusion.svg" alt="confusion">
+<figcaption>Fig. 6. Confusion matrices. (a) Isolation Forest flags vs. the z-rule on test months. (b) The model with NDVI vs. the model without it, all months.</figcaption>
+</figure>
+
+<p>Fig. 6(a) compares the forest with the z-rule on the 47,379 unseen months. Of the 67 months that meet the rule, the forest flags 31. It also flags 910 months the rule does not. These are not necessarily mistakes: the rule only looks at the total count, while the forest also reacts to burning inside protected areas, intensity and night burning. Without labels, this matrix shows how the two disagree, not which is right.</p>
+
+<p>Fig. 6(b) compares the model with and without the NDVI features. They agree on 99.5% of all months and on 2,497 flagged ones. 308 months are flagged only without NDVI and 340 only with it.</p>
+
+<h3>D. Comparison with Baselines</h3>
+
+<p class="tcap">Table XI<br>Event Clustering Baselines (Fire Year 2023/24, 415,226 Detections)</p>
+<table>
+<thead><tr><th>Method</th><th>Events</th><th>Noise</th><th>Max size (km)</th><th>Max days</th><th>Silhouette</th></tr></thead>
+<tbody><tr><td>ST-DBSCAN (ours)</td><td class="r">26,586</td><td class="r">23.9%</td><td class="r">61.0</td><td class="r">32.6</td><td class="r">0.466</td></tr><tr><td>Same-day 1.5 km grid</td><td class="r">41,755</td><td class="r">49.1%</td><td class="r">2.1</td><td class="r">0.7</td><td class="r">0.487</td></tr><tr><td>Spatial DBSCAN (no time)</td><td class="r">7,624</td><td class="r">3.2%</td><td class="r">656.3</td><td class="r">361.0</td><td class="r">-0.612</td></tr><tr><td>No clustering</td><td class="r">415,226</td><td class="r">0.0%</td><td class="r">0.0</td><td class="r">0.0</td><td class="r">&ndash;</td></tr></tbody>
+</table>
+
+<p><b>Clustering.</b> Table XI compares ST-DBSCAN with three baselines on the same year. A <i>same-day 1.5 km grid</i> has a slightly higher silhouette (0.487), but leaves half the detections as noise and cannot follow a fire that spreads past one cell or lasts more than a day. <i>DBSCAN in space only</i> (the method we used before) ignores time, so a whole year of burning in one area merges into a single &ldquo;event&rdquo; 656 km across and 361 days long; its silhouette is negative. <i>No clustering</i> counts every detection as a separate fire, so one fire seen on ten overpasses counts ten times. ST-DBSCAN is the only method that gives events of a believable size and duration.</p>
+
+<p class="tcap">Table XII<br>Anomaly Detection Baselines</p>
+<table>
+<thead><tr><th>Method</th><th>Flagged, unseen</th><th>Above expected</th><th>Median detections</th><th>In parks</th><th>Overlap with ours</th></tr></thead>
+<tbody><tr><td>Isolation Forest + NDVI (ours)</td><td class="r">2.0%</td><td class="r">69%</td><td class="r">175</td><td class="r">56%</td><td class="r">100%</td></tr><tr><td>Isolation Forest, no NDVI</td><td class="r">1.9%</td><td class="r">62%</td><td class="r">165</td><td class="r">54%</td><td class="r">89%</td></tr><tr><td>Local Outlier Factor</td><td class="r">5.5%</td><td class="r">35%</td><td class="r">0</td><td class="r">2%</td><td class="r">1%</td></tr><tr><td>z-score top 2% (rule)</td><td class="r">0.9%</td><td class="r">100%</td><td class="r">9</td><td class="r">11%</td><td class="r">15%</td></tr></tbody>
+</table>
+
+<p><b>Anomaly detection.</b> Table XII compares four methods, each set to flag 2% of training months. The &ldquo;Above expected&rdquo; column is the share of flags where burning was higher than usual, which is usually what matters. <i>Local Outlier Factor</i> [10] flags 5.5% of unseen months (it drifts) and at least half of its flags are months with no fire at all, which are rare in some districts but not interesting. The <i>z-score rule</i> flags only surges, but small ones (median 9 detections) and few inside parks. The <i>forest without NDVI</i> is close to ours (89% overlap) but flags more &ldquo;less burning than usual&rdquo; months. Our model gives the largest, most park-related surges, which fits RQ3.</p>
+
+<p class="tcap">Table XIII<br>Burning vs. Vegetation the Month Before (January&ndash;April)</p>
+<table>
+<thead><tr><th>NDVI month before, vs. usual</th><th class="r">Mean change</th><th class="r">Months above expected</th></tr></thead>
+<tbody>
+<tr><td>Driest fifth</td><td class="r">&minus;0.065</td><td class="r">45.2%</td></tr>
+<tr><td>2nd</td><td class="r">&minus;0.017</td><td class="r">41.6%</td></tr>
+<tr><td>3rd</td><td class="r">+0.003</td><td class="r">38.2%</td></tr>
+<tr><td>4th</td><td class="r">+0.022</td><td class="r">36.5%</td></tr>
+<tr><td>Greenest fifth</td><td class="r">+0.063</td><td class="r">34.0%</td></tr>
+</tbody>
+</table>
+
+<p><b>Effect of the NDVI features.</b> Table XIII (from <code>docs/mining.md</code>, run of 19 November 2026) shows why we kept them. In the burning season, districts that were drier than usual the month before burned more than expected 45% of the time, against 34% for the greenest. The link is weak (Spearman &minus;0.12) but consistent. Adding NDVI moved the model's flags from &ldquo;less burning than usual&rdquo; toward surges after dry months (Table XII, rows 1&ndash;2), without changing the most anomalous months.</p>
+
+<h3>E. Scalability and Mining Latency</h3>
+
+<figure class="wide">
+<img src="figures/scalability.svg" alt="scalability">
+<figcaption>Fig. 7. Run time against data volume. (a) Clustering subsamples of fire year 2023/24. (b) Fitting the Isolation Forest on more training months and scoring all 142,137.</figcaption>
+</figure>
+
+<figure>
+<img src="figures/latency.svg" alt="latency">
+<figcaption>Fig. 8. Time per pipeline step in the nightly Airflow run of 2 December 2026. Mining steps in red.</figcaption>
+</figure>
+
+<p><b>Scalability.</b> In Fig. 7(a), clustering time grows a little faster than the data: ten times more detections (42k to 415k) take about 34 times longer, because dense areas have more neighbour pairs. Even so, a full fire year takes only 2.1 s. Space-only DBSCAN is about twice as fast but gives the wrong result (Table XI). In Fig. 7(b), the forest's time hardly changes with more training data (1.11 s to 1.2 s), because each tree only ever sees 256 rows; most of the time is scoring.</p>
+
+<p><b>Latency.</b> Fig. 8 shows a full nightly run took 57 minutes. The two mining jobs took 446 s (13%). Most of the fire-event job's 416 s is reading from and writing to the database and computing silhouettes, not clustering. The anomaly job takes 30 s; once features are built (2.48 s), scoring one new month for all 929 districts takes 14 ms. The slowest steps are cleaning and the district spatial join, not mining.</p>
+
+<h3>F. Mining Interpretation</h3>
+
+<figure>
+<img src="figures/shap.svg" alt="shap">
+<figcaption>Fig. 9. Feature importance of the Isolation Forest: mean absolute SHAP value over all flagged months and 2,000 random normal months.</figcaption>
+</figure>
+
+<p><b>Feature importance.</b> SHAP values [9] split each score into the contribution of each feature. Fig. 9 shows that the model relies most on burning inside protected areas: the park count, the park share and the park count's deviation from normal are the top three. The NDVI features matter least. So when the model says a month is unusual, it is mostly saying &ldquo;far more burning inside parks than this district normally has&rdquo;.</p>
+
+<p class="tcap">Table XIV<br>Most Anomalous Unseen District-Months</p>
+<table>
+<thead><tr><th>Month</th><th>District, province</th><th>Detections</th><th>In parks</th><th>Expected</th></tr></thead>
+<tbody>
+<tr><td class="d">2026-04</td><td>Fak Tha, Uttaradit</td><td class="r">711</td><td class="r">652</td><td class="r">25</td></tr>
+<tr><td class="d">2023-04</td><td>Phu Kradung, Loei</td><td class="r">284</td><td class="r">270</td><td class="r">8</td></tr>
+<tr><td class="d">2026-04</td><td>Nong Bua Daeng, Chaiyaphum</td><td class="r">726</td><td class="r">593</td><td class="r">53</td></tr>
+<tr><td class="d">2026-04</td><td>Klong Lan, Kamphaeng Phet</td><td class="r">1,316</td><td class="r">1,284</td><td class="r">88</td></tr>
+<tr><td class="d">2023-04</td><td>Klong Lan, Kamphaeng Phet</td><td class="r">743</td><td class="r">717</td><td class="r">67</td></tr>
+</tbody>
+</table>
+
+<p>Table XIV confirms this: the top unseen months all had 10 to 35 times their expected count, almost all inside parks. Flags per fire year also follow the known bad years: 2015/16 (325), 2018/19 (292), 2019/20 (388), 2022/23 (274) and 2025/26 (267) have the most.</p>
+
+<p><b>Extracted rules.</b> To turn the model into rules people can use without it, we fitted a decision tree of depth 3 to the forest's flags. The tree matches the forest on 99.2% of all months; 92% of the months it flags are also flagged by the forest, and it finds 64% of the forest's flags. Translated from log scale, its rules are:</p>
+<ol>
+<li>More than about <b>86 detections inside protected areas</b> in a district in one month: unusual.</li>
+<li>Between 47 and 86 detections inside parks, and the park count more than about <b>3.4 times its usual level</b>: unusual.</li>
+<li>Fewer detections inside parks, but the park count more than <b>4.8 times</b> its usual level and the total count more than <b>3.6 times</b> its usual level: unusual.</li>
+</ol>
+
+<p><b>Actionable recommendations.</b></p>
+<ul>
+<li>Park and district offices can run Rules 1&ndash;3 on the monthly VIIRS count as a simple alert, with no machine learning needed.</li>
+<li>Patrols and fire-break work should focus on the western and northern parks (Salawin, Lum Nam Pai, Mae Wong, Huai Kha Khaeng) before February, when the month-long burning complexes begin.</li>
+<li>Reports on &ldquo;how many fires&rdquo; should count events, not detections: an event holds about 10 detections on average.</li>
+<li>Vegetation that is drier than usual the month before is a weak warning sign (Spearman &minus;0.12 with excess burning, January&ndash;April); it is useful as a supporting signal, not on its own.</li>
+</ul>
+
+<h2>VI. Discussion</h2>
+
+<p><b>RQ1: fire events.</b> Yes. ST-DBSCAN produced events of believable size and length, with a silhouette of 0.525 overall, and was stable to small changes in its settings. It is weakest in the hot season, when fires burn next to each other for weeks. There, the method still finds the burning areas correctly, but the line between one &ldquo;event&rdquo; and the next becomes a matter of definition.</p>
+
+<p><b>RQ2: protected areas.</b> About a quarter of Thai fire detections (25.3%) fall inside a designated protected area, and 23.6% of fire events touch one; proposed parks add another 3.6% of detections. Large events are far more likely to involve a park than small ones (Table VIII). Because the warehouse matches each fire to the park version valid on its date, this share can be compared fairly across years.</p>
+
+<p><b>RQ3: unusual burning.</b> The Isolation Forest flags about 2% of district-months, both in training and on unseen years. Its strongest flags are sudden surges inside parks, often 10 to 35 times what the district normally has. These are the months a park manager would most want to know about. The model is also simple to explain: three rules reproduce most of it.</p>
+
+<p><b>What worked.</b> Two decisions mattered more than the choice of algorithm: using one satellite for the anomaly counts, and comparing each district only with its own past. Without the first, every recent month looks unusual. Without the second, districts that always burn would always be flagged.</p>
+
+<h2>VII. System Reproducibility</h2>
+
+<p><b>Containers.</b> <code>docker-compose.yml</code> starts four containers: the PostGIS warehouse, the Airflow webserver and scheduler, and Airflow's own metadata database. The warehouse schema is created automatically from the numbered SQL scripts in <code>init-scripts/</code>. The Airflow image is built from <code>airflow/Dockerfile</code> with the project's <code>requirements.txt</code>.</p>
+
+<p><b>Pipeline script.</b> <code>dags/airflow_dag.py</code> defines the full 21-task pipeline and runs it daily at 02:00. Each task can also be run by hand from the repository root, in the order listed in the README.</p>
+
+<p><b>README.</b> The README gives step-by-step setup and replication:</p>
+<ol>
+<li><code>cp .env.example .env</code> and fill in the free FIRMS, Earthdata and Earth Engine credentials.</li>
+<li><code>docker compose up -d --build</code>.</li>
+<li>Open Airflow at <code>localhost:8080</code> and trigger <code>fire_dwh_orchestration_dag</code> (the first download takes some hours).</li>
+<li>Optionally, <code>python report/make_figures.py</code> to recreate every figure and number in this report.</li>
+</ol>
+
+<p><b>Determinism.</b> Every job uses a fixed seed and writes a checksum. Running the mining jobs by hand and again through Airflow, on different Python and SciPy versions, gave identical row counts and checksums: the same input always gives the same event ids and scores.</p>
+
+<h2>VIII. Limitations</h2>
+
+<ul>
+<li><b>No ground truth.</b> We cannot report true precision or recall for the anomaly model. A labelled set (e.g., official burn-scar maps or park incident reports) is the most useful next step.</li>
+<li><b>More satellites, less noise.</b> With three VIIRS satellites since 2024, small fires are seen more often, so fire-event counts are not comparable across periods.</li>
+<li><b>Borders.</b> Only Thai detections are clustered, so an event on a border is cut.</li>
+<li><b>Not a forecast.</b> The anomaly model scores a month after it happens. It does not predict next month.</li>
+</ul>
+
+<h2>IX. Conclusion</h2>
+
+<p>We built a working, automated system that turns 13.6 million raw satellite detections into a clean star-schema warehouse and two mining results. ST-DBSCAN groups detections into about 307,000 fire events of believable size, and does better than grid, space-only and no-clustering baselines. The Isolation Forest finds district-months with unusual burning, stays stable on unseen years, and is easy to explain: it mainly picks out surges inside protected areas, which three simple rules capture well. The whole pipeline runs nightly in under an hour and gives identical results on every rerun. The main next step is a labelled set of real fire incidents, so the anomaly model can be measured for accuracy and not only for stability.</p>
+
+<h2>References</h2>
+<div class="refs">
+<p>[1] NASA, &ldquo;Fire Information for Resource Management System (FIRMS),&rdquo; MODIS C6.1 and VIIRS 375 m active fire products. https://firms.modaps.eosdis.nasa.gov/</p>
+<p>[2] GADM, &ldquo;Database of Global Administrative Areas,&rdquo; version 4.1. https://gadm.org</p>
+<p>[3] UNEP-WCMC and IUCN, &ldquo;Protected Planet: The World Database on Protected Areas (WDPA),&rdquo; Cambridge, UK, 2026.</p>
+<p>[4] K. Didan, &ldquo;MODIS/Terra Vegetation Indices 16-Day L3 Global 250m SIN Grid V061,&rdquo; NASA LP DAAC, 2021.</p>
+<p>[5] M. Ester, H.-P. Kriegel, J. Sander, and X. Xu, &ldquo;A density-based algorithm for discovering clusters in large spatial databases with noise,&rdquo; in <i>Proc. KDD</i>, 1996, pp. 226&ndash;231.</p>
+<p>[6] D. Birant and A. Kut, &ldquo;ST-DBSCAN: An algorithm for clustering spatial&ndash;temporal data,&rdquo; <i>Data &amp; Knowledge Engineering</i>, vol. 60, no. 1, pp. 208&ndash;221, 2007.</p>
+<p>[7] P. J. Rousseeuw, &ldquo;Silhouettes: A graphical aid to the interpretation and validation of cluster analysis,&rdquo; <i>J. Comput. Appl. Math.</i>, vol. 20, pp. 53&ndash;65, 1987.</p>
+<p>[8] F. T. Liu, K. M. Ting, and Z.-H. Zhou, &ldquo;Isolation forest,&rdquo; in <i>Proc. IEEE ICDM</i>, 2008, pp. 413&ndash;422.</p>
+<p>[9] S. M. Lundberg and S.-I. Lee, &ldquo;A unified approach to interpreting model predictions,&rdquo; in <i>Proc. NeurIPS</i>, 2017, pp. 4765&ndash;4774.</p>
+<p>[10] M. M. Breunig, H.-P. Kriegel, R. T. Ng, and J. Sander, &ldquo;LOF: Identifying density-based local outliers,&rdquo; in <i>Proc. ACM SIGMOD</i>, 2000, pp. 93&ndash;104.</p>
+<p>[11] R. Kimball and M. Ross, <i>The Data Warehouse Toolkit</i>, 3rd ed. Wiley, 2013.</p>
+</div>
+
+
+<h2>Appendix A: Surrogate Rule Tree</h2>
+<p class="ni">The depth-3 decision tree fitted to the Isolation Forest's flags (Section V-F). Values are on the log scale of Table V; &ldquo;True&rdquo; means anomalous.</p>
+<pre>|--- log_n_pa &lt;= 3.88
+|   |--- dev_log_n_pa &lt;= 1.56
+|   |   |--- expected_log_n &lt;= 5.48
+|   |   |   |--- class: False
+|   |   |--- expected_log_n &gt;  5.48
+|   |   |   |--- class: False
+|   |--- dev_log_n_pa &gt;  1.56
+|   |   |--- dev_log_n &lt;= 1.28
+|   |   |   |--- class: False
+|   |   |--- dev_log_n &gt;  1.28
+|   |   |   |--- class: True
+|--- log_n_pa &gt;  3.88
+|   |--- log_n_pa &lt;= 4.47
+|   |   |--- dev_log_n_pa &lt;= 1.23
+|   |   |   |--- class: False
+|   |   |--- dev_log_n_pa &gt;  1.23
+|   |   |   |--- class: True
+|   |--- log_n_pa &gt;  4.47
+|   |   |--- log_n_pa &lt;= 4.93
+|   |   |   |--- class: True
+|   |   |--- log_n_pa &gt;  4.93
+|   |   |   |--- class: True</pre>
+
+<h2>Appendix B: Replication Commands</h2>
+<pre>git clone https://github.com/shirajpng/fire-analysis-dwhm.git
+cd fire-analysis-dwhm
+cp .env.example .env        # add FIRMS, Earthdata, Earth Engine keys
+docker compose up -d --build
+# Airflow UI: http://localhost:8080 -> trigger
+#   fire_dwh_orchestration_dag
+# or run the steps by hand, in order:
+python controllers/load_stage.py
+python controllers/clean_stage.py
+python controllers/load_reference.py
+python controllers/locate_stage.py
+python controllers/load_wdpa.py
+python controllers/locate_protected_area.py
+python controllers/load_dds.py
+python controllers/load_ndvi.py
+python controllers/impute_ndvi.py
+python controllers/load_ndvi_dds.py
+python controllers/mine_fire_events.py
+python controllers/mine_district_anomalies.py
+python controllers/olap_benchmark.py
+# figures and numbers in this report:
+pip install -r report/requirements.txt
+python report/make_figures.py</pre>
+
+</div>
+</body>
+</html>

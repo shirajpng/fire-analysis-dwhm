@@ -63,6 +63,7 @@ dags/airflow_dag.py        Airflow DAG: extraction, then steps 1–7 below, dail
 docs/                      one document per ETL step, with counts for the report
 olap/                      the five OLAP queries, one .sql file each (docs/olap_queries.md)
 olap_query_results/        their results, query plans and benchmark.csv (written by olap_benchmark.py)
+report/                    final report (final_report.pdf / .html) and make_figures.py, which recreates its figures and numbers
 docker-compose.yml         PostGIS warehouse + Airflow
 ```
 
@@ -145,6 +146,7 @@ and logs the run in `meta.event_log`. Run times are from the current full datase
 | 7a | `python controllers/mine_fire_events.py` | `dds` → `dds.ml_fire_event` (306,689 events) + detection and silhouette tables | ~4 min | [mining.md](docs/mining.md) |
 | 7b | `python controllers/mine_district_anomalies.py` | `dds` + NDVI → `dds.ml_district_month_anomaly` (142,137 district-months) | ~35 s | [mining.md](docs/mining.md) |
 | 8 | `python controllers/olap_benchmark.py` | `dds` → `olap_query_results/` (5 OLAP queries, timings, plans; read-only; not in Airflow) | ~8 min | [olap_queries.md](docs/olap_queries.md) |
+| 9 | `python report/make_figures.py` | `dds` → `report/figures/`, `report/results.json` (read-only; needs `pip install -r report/requirements.txt`; not in Airflow) | ~15 min | [final_report.pdf](report/final_report.pdf) |
 
 - `load_stage.py` is incremental (a file manifest skips files already loaded);
   `--year 2020` loads one year as a test, `--full-reload` starts over.
