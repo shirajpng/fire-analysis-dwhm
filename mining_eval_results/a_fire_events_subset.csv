@@ -1,0 +1,5 @@
+scope,method,detections,events,noise_pct,largest_event,median_event,silhouette,silhouette_sampled,silhouette_exact,note,ari_noise_as_singletons,ari_both_clustered
+"50,000 consecutive detections 20240201..20240217","ST-DBSCAN (1.5 km, 2 days, 3)",50000,3745,23.0,739,5.0,0.5581,2000,2000,,1.0,1.0
+"50,000 consecutive detections 20240201..20240217","DBSCAN space only (1.5 km, 3)",50000,3080,14.67,2233,5.0,0.3442,2000,2000,"372,657 neighbour pairs",0.4873,0.5033
+"50,000 consecutive detections 20240201..20240217",1.5 km grid cell x local day (>= 3),50000,5265,47.15,37,4.0,0.5724,2000,2000,,0.08,0.1153
+"50,000 consecutive detections 20240201..20240217","HDBSCAN (min cluster 3, min samples 3)",50000,6940,15.49,278,5.0,0.6128,2000,2000,Euclidean in the scaled space-time,0.2133,0.2934
