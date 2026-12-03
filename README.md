@@ -1,59 +1,87 @@
 # fire-analysis-dwhm
 
-A spatial data warehouse for active fires in Thailand (ITCS544 term project).
-NASA FIRMS fire detections (MODIS and VIIRS, 2012-01-20 to 2026-09) are cleaned,
-located in the Thai district → province → country hierarchy (GADM), matched
-point-in-time to protected areas (WDPA, SCD Type 2), and loaded into a star schema
-in PostgreSQL/PostGIS for OLAP queries and data mining.
+A data warehouse of satellite fire detections for Thailand, built for the course
+ITCS544 Data Mining and Data Warehousing (Mahidol University, Term 1/2026).
 
-Example result (RQ2): **25.3% of the fire detections in Thailand fall inside a
-Designated or Inscribed protected area**, plus 3.6% only inside a Proposed one
-([per-year table](docs/etl_protected_area.md#rq2-share-of-thai-fires-inside-protected-areas-per-year)).
+## What is this?
 
-## Architecture
+Satellites circle the Earth every day and flag spots on the ground that look like
+they are burning. NASA publishes these **fire detections** for free. This project:
+
+1. collects about 14 years of them (2012 to 2026) for Thailand and its surroundings,
+2. cleans them and works out which district and which protected area each one is in,
+3. stores everything in a database designed for fast questions (a **data warehouse**),
+4. runs two **data mining** jobs that find patterns no one searched for by hand.
+
+Questions it can answer in seconds:
+
+- Which provinces burn the most each year?
+- How many fires happen inside national parks and wildlife sanctuaries?
+- Which district-months burned far more than that district normally does?
+
+## Results at a glance
+
+| | |
+|---|---:|
+| Fire detections processed | 13.6 million |
+| Of those, inside Thailand | 4.4 million |
+| Thai detections inside a protected area | **25.3%** |
+| Fire events found by clustering | about 300,000 |
+| District-months scored for unusual burning | about 140,000 |
+
+Details and per-year tables are in [docs/](docs/). Numbers change a little when the
+data is refreshed, so each document says which run it comes from.
+
+## Key terms
+
+| Term | Plain meaning |
+|---|---|
+| **Fire detection (hotspot)** | One spot a satellite flagged as burning, with a time, a location and a brightness |
+| **NASA FIRMS** | NASA's free service that publishes fire detections |
+| **MODIS** | A sensor on the Terra and Aqua satellites. Each detection covers about 1 km on the ground |
+| **VIIRS** | A newer sensor on the Suomi-NPP, NOAA-20 and NOAA-21 satellites. Sharper: about 375 m per detection |
+| **FRP** | Fire radiative power: how much heat a fire gives off, in megawatts |
+| **NDVI** | A score for how green and healthy vegetation looks from space. Low means dry or bare |
+| **GADM** | A free map of country, province and district borders |
+| **Protected area (WDPA)** | A national park, wildlife sanctuary and similar. WDPA is the world database of them |
+| **Data warehouse** | A database built for reading and analysis rather than for everyday updates |
+| **ETL** | Extract, Transform, Load: the steps that bring raw data in, clean it and load it into the warehouse |
+| **Star schema** | A table layout with one big table of events (the fires) surrounded by small lookup tables (date, place, park, ...) |
+| **SCD Type 2** | A way to keep history when something changes. Here, a park's record keeps one row per version, so a fire is matched to the park as it was on that date |
+| **PostGIS** | An add-on that lets PostgreSQL work with maps and locations |
+| **OLAP** | Fast summary questions over big data, such as "fires per province per year" |
+| **DBSCAN / ST-DBSCAN** | A clustering method: detections that are close together form a group. The "ST" version also requires them to be close in time |
+| **Isolation Forest** | A method that finds unusual rows: those that are easy to separate from all the others |
+| **Imputation** | Filling gaps in the data, for example vegetation readings hidden by clouds |
+| **Docker** | A tool that runs the database in a ready-made box, so no manual installation is needed |
+| **Airflow** | A scheduler that runs all the steps automatically every night |
+
+## How it works
 
 ```mermaid
 flowchart LR
-    subgraph sources[Sources]
-        F[NASA FIRMS<br/>MODIS, VIIRS<br/>SP + NRT]
-        G[GADM 4.1<br/>boundaries]
-        W[WDPA<br/>current release +<br/>monthly snapshots]
-        N[NASA AppEEARS<br/>MOD13Q1 NDVI]
-    end
-    R[(data-extraction-scripts/raw/<br/>+ _manifest.jsonl)]
-    subgraph stage[stage schema]
-        S1[raw_firms_*<br/>as delivered]
-        S2[fire_detection_clean<br/>typed, conformed, deduplicated]
-        S3[fire_detection_location<br/>district / outside Thailand]
-        S4[fire_detection_protected_area<br/>+ pa_bridge]
-        S5[raw_ndvi]
-        S6[ndvi_clean, ndvi_point<br/>cloud gaps imputed]
-    end
-    NV[fact_ndvi_district_month]
-    subgraph dds[dds schema: star]
-        D[fact_active_fire<br/>+ 6 dimensions + bridge]
-        ML[ml_fire_event<br/>ml_district_month_anomaly]
-    end
-    M[(meta schema<br/>event_log, dq_metrics)]
-    F & G & W & N --> R
-    R --> S1 --> S2 --> S3 --> S4 --> D --> ML
-    R --> S5 --> S6 --> NV --> ML
-    stage -.-> M
-    dds -.-> M
+    A["1. Collect<br/>NASA fire data,<br/>boundaries, parks,<br/>vegetation"] --> B["2. Clean<br/>fix types, remove<br/>duplicates, flag<br/>bad rows"]
+    B --> C["3. Place<br/>which district?<br/>which park?"]
+    C --> D[("4. Warehouse<br/>star schema<br/>in PostgreSQL")]
+    D --> E["5. Analyse<br/>SQL questions,<br/>fire events,<br/>unusual months"]
 ```
 
-- **`stage`**: staging and transformation tables. Every step reads the previous
-  one, so each can be checked and rerun on its own.
-- **`dds`**: the dimensional data store (star schema), the layer to query.
-- **`meta`**: run log (`event_log`), data-quality counts per step and sensor
-  (`dq_metrics`), validation results.
-- **`nds`**: an NDS layer exists in the 03 script but is not used; whether to use
-  it is a pending team decision.
+1. **Collect.** Scripts in `data-extraction-scripts/` download fire detections,
+   borders, protected areas and vegetation into a `raw/` folder.
+2. **Clean.** Types are fixed, exact duplicates removed, and doubtful rows flagged
+   (for example gas flares and offshore detections) rather than deleted.
+3. **Place.** Each detection is matched to a district and to the protected area it
+   lies in, using the park's record as of the fire's date.
+4. **Warehouse.** The result is loaded into a star schema (table `fact_active_fire`
+   plus lookup tables). Every step checks itself and rolls back if a check fails.
+5. **Analyse.** SQL queries and two mining jobs read the warehouse (below).
 
-The star schema (ERD, bus matrix, grain) is described in
+The database has three areas (schemas): `stage` (work in progress), `dds` (the
+finished star schema, the part to query) and `meta` (a log of every run and its
+data-quality counts). The layout is described in
 [docs/dds_star_schema.md](docs/dds_star_schema.md).
 
-## Repository layout
+## The two mining jobs
 
 ```
 data-extraction-scripts/   extraction: one script per source, lands files in raw/ (see extraction_readme.md)
@@ -66,46 +94,47 @@ olap_query_results/        their results, query plans and benchmark.csv (written
 report/                    final report (final_report.pdf / .html) and make_figures.py, which recreates its figures and numbers
 docker-compose.yml         PostGIS warehouse + Airflow
 ```
+**1. Fire events (ST-DBSCAN).** One real fire is often seen several times, by
+several satellites and on several days. The job groups detections that are within
+1.5 km and 2 days of each other into one **fire event**. Isolated detections stay
+ungrouped as noise. Result: about 300,000 events, many of them seen by more than one
+satellite. Method, tests and parameter choices: [docs/mining.md](docs/mining.md).
 
-Legacy files, superseded and due for removal in a cleanup:
-`controllers/etl.py`, `controllers/etl_dim_fact.py`, `init-scripts/04_spatial_join.sql`,
-the `stage.stg_*` tables (02), `dds.dim_location_spatial` (03) and
-`dds.ml_fire_anomalies` (05). Don't build on them.
-The full list is in [docs/dds_star_schema.md](docs/dds_star_schema.md#superseded-legacy-objects).
+**2. Unusual months (Isolation Forest).** For every district and month, the job
+compares burning with what that district usually shows in the same calendar month,
+adds the vegetation state of the month before (NDVI), and flags the roughly 2% that
+look most unusual. Most flags are surges inside protected areas, and the flagged
+years match the known bad fire seasons. Details: [docs/mining.md](docs/mining.md).
 
-## Quick start
+## Run it yourself
 
-**Prerequisites:** Docker (Docker Desktop), Python 3.12, and for extraction the
-credentials described in [extraction_readme.md](extraction_readme.md) (FIRMS map
-key, NASA Earthdata login, Earth Engine).
+You need Docker Desktop and Python 3.12. The downloaded raw data is not in git: ask
+a teammate for the `data-extraction-scripts/raw/` folder, or download it yourself
+(takes hours and needs free NASA and Google accounts, see
+[extraction_readme.md](extraction_readme.md)).
 
 ```bash
-# 1. Python environment
+# 1. Python packages
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Credentials for extraction (placeholders only; .env is gitignored)
-cp .env.example .env                 # then fill in FIRMS_MAP_KEY, EARTHDATA_*, EE_PROJECT
-
-# 3. Start the warehouse only (no Airflow)
+# 2. Start the database only
 docker compose up -d postgres_dwh
 docker exec fire_dwh_db pg_isready -U dwh_admin -d fire_dwh
-```
 
-The database runs in the container `fire_dwh_db` on `localhost:5432`, database
-`fire_dwh`, user `dwh_admin`, password `admin123` (local development values; the
-jobs read `DWH_HOST`, `DWH_PORT`, `DWH_DB`, `DWH_USER`, `DWH_PASSWORD` to override
-them).
-
-### Init scripts and table changes
-
-`init-scripts/` is mounted at `/docker-entrypoint-initdb.d`. Postgres runs these
-scripts **only when the data volume is empty**, i.e. on the very first start.
-On an existing database, apply a new or changed script by hand:
-
-```bash
-docker exec fire_dwh_db psql -U dwh_admin -d fire_dwh -v ON_ERROR_STOP=1 \
-    -f /docker-entrypoint-initdb.d/11_ml_mining.sql
+# 3. Build the warehouse, in this order (about 1 hour in total)
+python controllers/load_stage.py
+python controllers/clean_stage.py
+python controllers/load_reference.py
+python controllers/locate_stage.py
+python controllers/load_wdpa.py
+python controllers/locate_protected_area.py
+python controllers/load_dds.py
+python controllers/load_ndvi.py
+python controllers/impute_ndvi.py
+python controllers/load_ndvi_dds.py
+python controllers/mine_fire_events.py
+python controllers/mine_district_anomalies.py
 ```
 
 - Table changes always go in a **new** numbered file (`12_….sql`), never into an
@@ -167,89 +196,26 @@ and logs the run in `meta.event_log`. Run times are from the current full datase
   results.
 
 ### With Airflow
+Each job is safe to rerun: it replaces its own output. The database runs on
+`localhost:5432`, name `fire_dwh`, user `dwh_admin`, password `admin123` (local
+development values only).
 
-```bash
-docker compose up -d --build        # warehouse + Airflow; UI at http://localhost:8080 (airflow / airflow)
-```
+> **Never run `docker compose down -v`.** The `-v` deletes the database volume,
+> which means the whole warehouse. `docker compose stop` is safe.
 
-`dags/airflow_dag.py` (`fire_dwh_orchestration_dag`) runs daily at 02:00:
+**To run everything nightly with Airflow:** `docker compose up -d --build`, then open
+<http://localhost:8080> (login `airflow` / `airflow`). The pipeline starts as soon as
+Airflow is up. Run times, memory settings and Airflow notes are in
+[docs/technical_reference.md](docs/technical_reference.md).
 
-```
-extract_boundaries → … → extraction_inventory     9 extraction tasks (step 0)
-  → load_stage → clean_stage → load_reference → locate_stage
-  → load_wdpa → locate_protected_area → load_dds   steps 1–5
-  → load_ndvi → impute_ndvi → load_ndvi_dds        step 6
-  → mine_fire_events → mine_district_anomalies     step 7
-```
-
-- The extraction tasks run one after another whether or not the previous one
-  succeeded, so one failed source doesn't stop the others. `load_stage` only
-  starts if **all** of them succeeded: a failed source marks the run failed
-  instead of loading stale data.
-- Each ETL task runs the same script as the table above (`controllers/` is
-  mounted into the containers) and retries once after 15 minutes. Its log in
-  the UI is the script's own output.
-- **Tested 2026-11-13** with a triggered run on a 4 GB Docker VM, Airflow up.
-  All 16 tasks succeeded on the first try in 58 minutes: extraction (incremental)
-  1.3 min, `clean_stage` 16.2, `load_reference` 1.3, `locate_stage` 15.8,
-  `locate_protected_area` 6.4, `load_dds` 16.9. All `load_dds` checks passed,
-  and the 4 new NRT files of that day (71 net new detections) reached the fact table.
-- **Mining tasks tested 2026-11-14**: `load_dds` was cleared with its downstream
-  tasks on an existing run. `mine_fire_events` took 5.8 min and
-  `mine_district_anomalies` 0.7 min, both succeeded on the first try, and their
-  tables had the same checksums as after a run by hand.
-- **Nightly runs 2026-11-16 to 11-19:** the full 20-task DAG (extraction, ETL,
-  mining, `load_ndvi`, `impute_ndvi`) succeeded every night, in 47–136 minutes.
-  Two tasks needed their automatic retry: `locate_stage` on 11-16 (its first
-  attempt was killed and left a `RUNNING` row in `meta.event_log`, log_key 89)
-  and `extract_wdpa` on 11-19. In those runs the NDVI tasks still came after
-  mining.
-- **Current order (21 tasks, NDVI before mining) not yet run as a DAG**: Airflow
-  parses it without import errors and lists the order above, and
-  `load_ndvi_dds` was run inside the scheduler container (36 s). The next
-  nightly run is its first.
-- The Airflow containers use lower memory settings (64MB / 256MB / 4 workers,
-  set in `docker-compose.yml`, overridable in `.env`) because they share the
-  Docker VM with the warehouse.
-- **Rebuild without extracting:** in the UI, open a run, click `load_stage`,
-  then **Clear** with **Downstream** ticked.
-- Runs never overlap (`max_active_runs=1`).
-- **Don't use `airflow tasks test` while the scheduler is running.** It creates a
-  temporary DAG run, which the scheduler picks up and starts executing alongside
-  the test, so two copies of the same job run at once. (The jobs' own checks
-  caught it and rolled both back, but nothing is gained.) To start a run, use
-  **Trigger DAG** in the UI or `airflow dags trigger fire_dwh_orchestration_dag`.
-
-## Current state
-
-| Stage | Rows | Doc |
-|---|---:|---|
-| FIRMS files staged, reconciled against the extraction inventory (0 difference) | 13,576,562 | [staging](docs/etl_staging_reconciliation.md) |
-| Clean detections (498 exact duplicates removed, 127,247 flagged but kept) | 13,576,064 | [cleaning](docs/etl_cleaning.md) |
-| Detections in Thailand (GADM; −0.47% against NASA's own Thailand archive) | 4,418,597 (32.5%) | [location](docs/etl_location.md) |
-| Thai detections in a Designated/Inscribed protected area | 1,118,834 (25.3%) | [protected areas](docs/etl_protected_area.md) |
-| `dds.fact_active_fire` (17 checks pass; reruns give identical checksums) | 13,576,064 | [star schema](docs/dds_star_schema.md) |
-| Fire events clustered from the 4,387,775 Thai `dq_pass` detections (run of 2026-11-14) | 306,689 | [mining](docs/mining.md) |
-| District-months scored for anomalous burning, with NDVI features; 2,838 flagged (run of 2026-11-19) | 142,137 | [mining](docs/mining.md) |
-| NDVI composites on 9,143 grid points; 31.1% had no usable value, 938,242 imputed (run of 2026-11-16) | 3,108,620 | [NDVI](docs/etl_ndvi.md) |
-| NDVI per Thai district and month (run of 2026-11-19) | 164,433 | [NDVI](docs/etl_ndvi.md#district--month-ddsfact_ndvi_district_month) |
-
-## Querying the warehouse
-
-Connect with any Postgres client to `localhost:5432/fire_dwh`, or:
+## Ask the warehouse a question
 
 ```bash
 docker exec -it fire_dwh_db psql -U dwh_admin -d fire_dwh
 ```
 
-**The fact table holds all 13.6M detections in the extraction box (5–21°N,
-97–106°E), including about 9.2M outside Thailand and the flagged rows.** For
-Thailand-only results, filter on `dim_location.in_thailand`, and normally also on
-`dim_detection_flag.dq_pass`. Dates and times (`date_key`, `time_key`) are Thai
-local time (Asia/Bangkok); the UTC time is on the fact as `acq_ts`.
-
 ```sql
--- Thai fires per province and fire year (Aug-Jul)
+-- Thai fires per province and fire year (August to July)
 SELECT d.fire_year_label, l.province_name, count(*) AS fires
   FROM dds.fact_active_fire f
   JOIN dds.dim_date d           USING (date_key)
@@ -258,79 +224,50 @@ SELECT d.fire_year_label, l.province_name, count(*) AS fires
  WHERE l.in_thailand AND q.dq_pass
  GROUP BY 1, 2
  ORDER BY 1, 3 DESC;
-
--- Fires per protected area, counting a fire in every park it lies in (bridge)
-SELECT p.name_eng, p.desig_eng, count(*) AS fires
-  FROM dds.bridge_fire_protected_area b
-  JOIN dds.dim_protected_area p USING (protected_area_key)
- GROUP BY 1, 2
- ORDER BY 3 DESC
- LIMIT 10;
 ```
 
-- `fact_active_fire.protected_area_key` is the park version valid on the fire's
-  date: `0` = in Thailand but outside every protected area, `-1` = outside
-  Thailand (not assessed).
-- `confidence_pct` exists for MODIS only; use `dim_detection_flag.confidence_class`
-  (low / nominal / high) to compare sensors.
-- Detection counts pool all sensors, and one fire is often seen by several of
-  them: shares are meaningful, absolute counts are detections, not distinct fires.
+The fact table also holds detections outside Thailand and flagged rows, so filter on
+`in_thailand` and `dq_pass` as above. Times are Thai local time. Five ready-made
+analytical queries with timings are in [docs/olap_queries.md](docs/olap_queries.md).
 
-## Data quality and audit
+## Project map
 
-- **`meta.event_log`**: one row per job run (status, rows, timings, checksums).
-- **`meta.dq_metrics`**: rows before / affected / after for every rule, per run and
-  sensor (cleaning rules, location classes, protected-area classes, star load).
-- **`meta.location_validation`**: our Thailand counts against NASA's
-  Thailand-clipped archive, per sensor and year.
-- **Built-in checks**: each job verifies its result before committing (row counts
-  reconciled, no orphan keys, measure totals equal to the clean table, no
-  overlapping SCD2 versions, …). A failed check rolls the whole job back, so a
-  table is never left half-loaded.
+| Folder or file | What it holds |
+|---|---|
+| `data-extraction-scripts/` | Download scripts, one per data source |
+| `controllers/` | The ETL and mining jobs, one script per step |
+| `init-scripts/` | Database table definitions, run automatically on first start |
+| `dags/airflow_dag.py` | The nightly Airflow schedule |
+| `olap/` | The five OLAP queries as `.sql` files |
+| `docs/` | One document per step, with the counts used in the report |
+| `docker-compose.yml` | The database and Airflow |
 
-## Known limitations and open items
+Folders and files marked as superseded in
+[docs/technical_reference.md](docs/technical_reference.md) are old and due for removal.
 
-- **The daily run rebuilds steps 2–5 in full** (about 57 minutes under Airflow),
-  even on a
-  day with no new files: only `load_stage` is incremental. The rebuild gives
-  identical results (`load_dds` compares checksums), so it is wasted work, not
-  wrong data. Skipping it on days with no new input is a possible improvement.
-- **`meta.etl_data_flow`** (03) is no longer written: the old placeholder Airflow
-  tasks were its only writers. Runs are logged in `meta.event_log`.
-- **Mining has no ground-truth labels**, so the anomaly model is not evaluated
-  with ROC-AUC or PR curves yet
-  ([docs/mining.md](docs/mining.md#evaluation-not-done-yet)). Adding NDVI
-  shifted its flags toward surges after dry months, but that is not an accuracy
-  gain anyone can measure without labels.
-- **NDS layer:** pending team decision; `nds.*` is created but unused.
-- **Legacy cleanup:** the superseded files and tables listed above.
-- **Not loaded yet:** land cover (AppEEARS) is extracted but not staged.
-- **Protected-area boundaries are current-only:** every SCD2 version uses the
-  latest WDPA polygon (details in
-  [docs/etl_protected_area.md](docs/etl_protected_area.md#limitations)).
+## Limits to keep in mind
+
+- **A detection is not a distinct fire.** The same fire can be seen by several
+  satellites. Use shares and fire events, not raw counts, to compare.
+- **Counts rise as satellites are added** (a second VIIRS satellite in 2018, a third
+  in 2024), so recent years look busier partly for that reason.
+- **Park borders are the latest version only.** Park membership changes over time,
+  but the shapes used are today's.
+- **The unusual-month model has no ground-truth labels**, so its flags are
+  "unusual", not "confirmed".
+- **Land cover is downloaded but not loaded yet.**
+
+The full list is in [docs/technical_reference.md](docs/technical_reference.md).
 
 ## Team and course
 
-- Shiraj Pradhanang
-- Shabirullah Azizi
-- Benjamin Fenelon
+Shiraj Pradhanang, Shabirullah Azizi, Benjamin Fenelon.
+ITCS544 Data Mining and Data Warehousing, Faculty of ICT, Mahidol University, Term 1/2026.
 
-ITCS544 Data Mining and Data Warehousing, Faculty of ICT, Mahidol University,
-Term 1/2026.
+## Data sources
 
-## Data sources and credits
-
-- **NASA FIRMS** active fire data: MODIS (Terra, Aqua; 1 km) and
-  VIIRS 375 m (Suomi-NPP, NOAA-20, NOAA-21), Standard Processing and Near Real-Time.
-  NASA Fire Information for Resource Management System, <https://firms.modaps.eosdis.nasa.gov/>.
-- **WDPA**: UNEP-WCMC and IUCN, Protected Planet, World Database on Protected Areas
-  (current release from Protected Planet; monthly history from Google Earth Engine
-  `WCMC/WDPA`). Cite with the citation file saved next to each release
-  (`raw/wdpa/CITATION_<release>.txt`).
-- **GADM 4.1** administrative boundaries, <https://gadm.org>.
-- **MOD13Q1 v061** (MODIS/Terra Vegetation Indices 16-Day L3 Global 250 m), NASA
-  LP DAAC, extracted with AppEEARS, <https://appeears.earthdatacloud.nasa.gov/>.
-
-WDPA and GADM data may not be redistributed, and FIRMS data is large, so no raw
-data is in this repository: it is downloaded by the extraction scripts into
-`data-extraction-scripts/raw/` (gitignored).
+- **NASA FIRMS** active fire data (MODIS and VIIRS), <https://firms.modaps.eosdis.nasa.gov/>
+- **WDPA**, UNEP-WCMC and IUCN, Protected Planet, <https://www.protectedplanet.net/>
+- **GADM 4.1** administrative boundaries, <https://gadm.org>
+- **MOD13Q1 v061** vegetation index (NDVI), NASA LP DAAC, via AppEEARS,
+  <https://appeears.earthdatacloud.nasa.gov/>

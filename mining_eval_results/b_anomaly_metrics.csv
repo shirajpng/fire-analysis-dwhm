@@ -1,0 +1,7 @@
+method,test_months,proxy_positive,roc_auc,average_precision,flagged,true_positives,precision_at_2pct,recall_at_2pct,lift_at_2pct,scores_tied_at_cutoff
+"Isolation Forest (stored model, seed 42)",45521,84,0.9408,0.1206,910,36,0.0396,0.4286,21.44,1
+"Isolation Forest, 'high' months only",45521,84,0.9305,0.13,910,37,0.0407,0.4405,22.03,1
+z_n (VIIRS z-score),45521,84,0.9296,0.1122,910,61,0.067,0.7262,36.33,1
+dev_log_n percentile rule,45521,84,0.931,0.285,910,62,0.0681,0.7381,36.92,1
+"LOF, unique training rows (20 neighbours)",45521,84,0.7929,0.0054,910,1,0.0011,0.0119,0.6,1
+"LOF, all training rows (sensitivity)",45521,84,0.7574,0.004,910,0,0.0,0.0,0.0,15
